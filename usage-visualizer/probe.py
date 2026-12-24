@@ -179,6 +179,7 @@ def agent_meta(entries):
     pids = {}
     for a, fg in zip(entries, fgs):
         meta[a["id"]]["argv"] = fg.get("argv") or []
+        meta[a["id"]]["fg_cwd"] = fg.get("cwd")
         if "codex" in (a.get("app") or "").lower() and fg.get("pid"):
             pids[a["id"]] = fg["pid"]
     if not pids:
@@ -576,8 +577,12 @@ def main():
                 for i, x in enumerate(argv):
                     if x == "--settings" and i + 1 < len(argv):
                         flag = argv[i + 1]
+                    elif x.startswith("--settings="):
+                        flag = x.split("=", 1)[1]
+                    if flag:
                         if not os.path.isabs(flag):
-                            flag = os.path.join(cwd, flag)
+                            flag = os.path.join(m.get("fg_cwd") or cwd, flag)
+                        break
                 info = probe_claude(cwd, cache, claude_path.get(aid), flag)
             else:
                 info = None
