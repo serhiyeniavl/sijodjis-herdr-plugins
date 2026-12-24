@@ -1,4 +1,4 @@
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, panes, theme, exec, run, appHome, window, checking, nextCommand, focused, props, openOverlay } from "herdr";
 
@@ -338,7 +338,7 @@ export default class UsageVisualizer extends View {
             .text_color(t.muted)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.refresh(cx))
-            .child("↻"),
+            .child(svg("mods/usage-visualizer/refresh.svg").size(14)),
         ]),
       ]),
       v_flex().flex_1().overflow_y_scrollbar().track_scroll(this.scroll).px(10).gap(8).pb(10).children(this.sections(t, cards, quotaRows, tips)),
