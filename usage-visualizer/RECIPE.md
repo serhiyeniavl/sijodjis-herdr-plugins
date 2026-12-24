@@ -38,7 +38,9 @@ probe: `hc get` (codex terminals only), `ps`, `lsof`, and `security
 find-generic-password -s "Claude Code-credentials"` (Anthropic path only).
 Files read: `~/.claude/projects/<slug>/*.jsonl` transcripts,
 `~/.claude/settings.json` (global env only, for the quota key/base URL),
-`~/.codex/sessions/**/rollout-*.jsonl`. Network: `https://api.z.ai` or
+`~/.codex/sessions/**/rollout-*.jsonl`, and — for display only (provider
+label, context window), never for credentials — the repo-local
+`<cwd>/.claude/settings.json` and `<cwd>/.claude/settings.local.json`. Network: `https://api.z.ai` or
 `https://open.bigmodel.cn` `/api/monitor/usage/quota/limit` (Bearer key from
 global settings, only to the host that global base URL names), and
 `https://api.anthropic.com/api/oauth/usage` (Keychain OAuth token). Cache:

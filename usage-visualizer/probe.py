@@ -8,6 +8,7 @@ Input (argv[1]): {"agents": [{"id", "app", "cwd"}], "quota": bool}
 """
 import calendar
 import glob
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -132,7 +133,9 @@ def claude_session_tokens(path, cache):
         if st.st_size > 64 * 1024 * 1024:
             return None
         key = "tok:" + path
-        hit = cache.get(key) or {}
+        hit = cache.get(key)
+        if not isinstance(hit, dict):
+            hit = {}
         start = base = 0
         if hit.get("size", 0) <= st.st_size and hit.get("line_start", 0) <= st.st_size:
             start, base = hit.get("line_start", 0), hit.get("total", 0)
@@ -158,19 +161,26 @@ def claude_session_tokens(path, cache):
 
 def agent_meta(entries):
     """Status comes live from the mod; only codex needs hc get (open rollout)."""
-    meta, pids = {}, {}
+    meta, codex_ids = {}, []
     for a in entries:
         aid = a["id"]
         meta[aid] = {"status_ms": a.get("since"), "state": a.get("status")}
-        if "codex" not in (a.get("app") or "").lower():
-            continue
+        if "codex" in (a.get("app") or "").lower():
+            codex_ids.append(aid)
+
+    def pid_of(aid):
         try:
-            r = subprocess.run(["hc", "get", aid, "--json"], capture_output=True, text=True, timeout=10)
-            fg = (json.loads(r.stdout).get("foreground") or {})
-            if fg.get("pid"):
-                pids[aid] = fg["pid"]
+            r = subprocess.run(["hc", "get", aid, "--json"], capture_output=True, text=True, timeout=5)
+            return (json.loads(r.stdout).get("foreground") or {}).get("pid")
         except Exception:
-            continue
+            return None
+
+    pids = {}
+    if codex_ids:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for aid, pid in zip(codex_ids, ex.map(pid_of, codex_ids)):
+                if pid:
+                    pids[aid] = pid
     if not pids:
         return meta
     try:
@@ -312,7 +322,7 @@ def probe_codex(cwd, forced=None):
             t = time.localtime(NOW - day * 86400)
             d = os.path.join(root, f"{t.tm_year:04d}", f"{t.tm_mon:02d}", f"{t.tm_mday:02d}")
             cands += glob.glob(os.path.join(d, "rollout-*.jsonl"))
-        cands.sort(key=os.path.getmtime, reverse=True)
+        cands.sort(key=mtime, reverse=True)
     for path in cands[:40]:
         meta = None
         try:
@@ -419,11 +429,18 @@ def quota_host(base_url):
     return u.hostname if u.hostname in QUOTA_HOSTS else None
 
 
+def cache_hit(cache, ck):
+    hit = cache.get(ck)
+    if isinstance(hit, dict) and isinstance(hit.get("data"), dict) and NOW - hit.get("at", 0) < QUOTA_TTL:
+        return hit["data"]
+    return None
+
+
 def fetch_zai_quota(host, key, cache):
     ck = f"quota:zai:{host}"
-    hit = cache.get(ck)
-    if hit and NOW - hit["at"] < QUOTA_TTL:
-        return hit["data"]
+    hit = cache_hit(cache, ck)
+    if hit:
+        return hit
     result = {"provider": QUOTA_HOSTS[host], "windows": []}
     try:
         raw = http_json(
@@ -456,9 +473,9 @@ def fetch_zai_quota(host, key, cache):
 
 def fetch_anthropic_quota(cache):
     ck = "quota:anthropic"
-    hit = cache.get(ck)
-    if hit and NOW - hit["at"] < QUOTA_TTL:
-        return hit["data"]
+    hit = cache_hit(cache, ck)
+    if hit:
+        return hit
     result = {"provider": "anthropic", "windows": []}
     try:
         creds = subprocess.run(
