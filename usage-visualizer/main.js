@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, panes, theme, exec, run, appHome, window, checking, nextCommand, focused, props } from "herdr";
+import { agents, panes, theme, exec, run, appHome, window, checking, nextCommand, focused, props, openOverlay } from "herdr";
 
 const MOD = "usage-visualizer";
 const REFRESH_MS = 15000;
@@ -35,6 +35,11 @@ function pct(used, window) {
   return Math.min(100, Math.round((used / window) * 100));
 }
 
+function clampPct(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+}
+
 function barColor(p, t) {
   if (p >= 85) return t.blocked;
   if (p >= 60) return t.ansi3;
@@ -54,14 +59,17 @@ export default class UsageVisualizer extends View {
     cx.timer.every(REFRESH_MS, (cx) => {
       if (window()?.visible) this.refresh(cx);
     });
-    if (_props?.band) {
-      this.refresh(cx);
-      return;
-    }
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "advice" && this.adviceIndex != null) this.scroll.scroll_to_item(this.adviceIndex);
+        if (c === "advice") {
+          if (props()?.band) {
+            openOverlay({ mod: MOD, kind: "window", key: "usage-full", width: 420, height: 760 });
+          } else {
+            this.showPlaybook = true;
+            if (this.adviceIndex != null) this.scroll.scroll_to_item(this.adviceIndex);
+          }
+        }
         if (c === "top") this.scroll.scroll_to_item(0);
         cx.notify();
       }
@@ -79,11 +87,11 @@ export default class UsageVisualizer extends View {
           .filter((a) => !a.address.includes("/"))
           .map((a) => {
             const p = paneList.find((p) => p.terminal === a.address);
-            return { id: a.address, app: a.app || a.program?.key || "", cwd: p?.cwd ?? null };
+            return { id: a.address, app: a.app || a.program?.key || "", cwd: p?.cwd ?? null, since: a.since, status: a.status };
           })
           .filter((a) => a.cwd);
         const probe = appHome() + "/mods/" + MOD + "/probe.py";
-        const r = await exec("python3", ["-I", probe, JSON.stringify({ agents: list, quota: true })], { timeout: 45000 });
+        const r = await exec("python3", ["-I", probe, JSON.stringify({ agents: list, quota: true })], { timeout: 60000 });
         if (r.code !== 0) throw new Error((r.stderr || "probe failed").trim().slice(0, 300));
         this.data = JSON.parse(r.stdout);
         this.err = null;
@@ -139,7 +147,7 @@ export default class UsageVisualizer extends View {
       if (q?.windows?.length) {
         kids.push(sep(), div().text_color(t.muted).child(info.provider + (q.plan ? " " + q.plan : "")));
         for (const w of q.windows.slice(0, 2)) {
-          const p = Math.round(w.used_percent ?? 0);
+          const p = clampPct(w.used_percent);
           kids.push(
             h_flex().gap(5).items_center().children([
               div().text_color(t.dim).text_size(10).child(w.label),
@@ -175,7 +183,7 @@ export default class UsageVisualizer extends View {
   quotaRow(name, q, t) {
     const rows = [];
     for (const w of q.windows || []) {
-      const p = Math.round(w.used_percent ?? 0);
+      const p = clampPct(w.used_percent);
       rows.push(
         v_flex().gap(2).children([
           h_flex().justify_between().children([
@@ -263,7 +271,7 @@ export default class UsageVisualizer extends View {
     for (const [prov, q] of Object.entries(d.providers || {})) {
       if (!q) continue;
       for (const w of q.windows || []) {
-        const p = Math.round(w.used_percent ?? 0);
+        const p = clampPct(w.used_percent);
         if (p >= 80)
           out.push(prov + " " + w.label + " quota at " + p + "%" + (w.resets_at ? " (resets in " + fmtReset(w.resets_at) + ")" : "") + " — pace heavy work.");
       }

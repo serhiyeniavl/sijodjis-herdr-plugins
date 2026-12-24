@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from urllib.parse import urlsplit
 
 HOME = os.path.expanduser("~")
 NOW = time.time()
@@ -26,7 +27,8 @@ QUOTA_TTL = 60
 def load_cache():
     try:
         with open(CACHE_PATH) as f:
-            return json.load(f)
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
     except Exception:
         return {}
 
@@ -34,8 +36,11 @@ def load_cache():
 def save_cache(cache):
     try:
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
-        with open(CACHE_PATH, "w") as f:
+        tmp = f"{CACHE_PATH}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             json.dump(cache, f)
+        os.replace(tmp, CACHE_PATH)
     except Exception:
         pass
 
@@ -102,9 +107,9 @@ def slug(cwd):
     return re.sub(r"[^a-zA-Z0-9]", "-", cwd)
 
 
-def sum_usage(fh):
+def sum_usage(lines):
     total = 0
-    for line in fh:
+    for line in lines:
         if '"usage"' not in line:
             continue
         try:
@@ -127,37 +132,41 @@ def claude_session_tokens(path, cache):
         if st.st_size > 64 * 1024 * 1024:
             return None
         key = "tok:" + path
-        hit = cache.get(key)
+        hit = cache.get(key) or {}
+        start = base = 0
+        if hit.get("size", 0) <= st.st_size and hit.get("line_start", 0) <= st.st_size:
+            start, base = hit.get("line_start", 0), hit.get("total", 0)
         with open(path, "rb") as f:
-            if hit and hit["size"] <= st.st_size:
-                f.seek(hit["size"])
-                if not hit.get("nl"):
-                    f.readline()
-                total = hit["total"] + sum_usage(f)
-            else:
-                total = sum_usage(f)
-            nl = True
-            if st.st_size:
-                f.seek(st.st_size - 1)
-                nl = f.read(1) == b"\n"
-        cache[key] = {"size": st.st_size, "total": total, "nl": nl}
+            f.seek(start)
+            data = f.read()
+        lines = data.split(b"\n")
+        partial = b""
+        if data and not data.endswith(b"\n"):
+            partial = lines.pop()
+        elif lines:
+            lines.pop()
+        total = base + sum_usage(l.decode("utf-8", "replace") for l in lines)
+        cache[key] = {
+            "size": st.st_size,
+            "total": total,
+            "line_start": st.st_size - len(partial),
+        }
         return total
     except Exception:
         return None
 
 
-def agent_meta(ids):
-    """Per terminal: open transcript (codex holds it), last status change, state."""
+def agent_meta(entries):
+    """Status comes live from the mod; only codex needs hc get (open rollout)."""
     meta, pids = {}, {}
-    for aid in ids:
+    for a in entries:
+        aid = a["id"]
+        meta[aid] = {"status_ms": a.get("since"), "state": a.get("status")}
+        if "codex" not in (a.get("app") or "").lower():
+            continue
         try:
             r = subprocess.run(["hc", "get", aid, "--json"], capture_output=True, text=True, timeout=10)
-            d = json.loads(r.stdout)
-            fg = d.get("foreground") or {}
-            meta[aid] = {
-                "status_ms": d.get("status_ms"),
-                "state": (d.get("status") or {}).get("state"),
-            }
+            fg = (json.loads(r.stdout).get("foreground") or {})
             if fg.get("pid"):
                 pids[aid] = fg["pid"]
         except Exception:
@@ -211,9 +220,16 @@ def agent_meta(ids):
     return meta
 
 
+def mtime(f):
+    try:
+        return os.path.getmtime(f)
+    except OSError:
+        return 0
+
+
 def readable_transcripts(d):
     files = glob.glob(os.path.join(d, "*.jsonl"))
-    return sorted((f for f in files if os.access(f, os.R_OK)), key=os.path.getmtime, reverse=True)
+    return sorted((f for f in files if os.access(f, os.R_OK)), key=mtime, reverse=True)
 
 
 def last_turn_ts(path):
@@ -374,10 +390,13 @@ def quota_from_rate_limits(rl):
         w = rl.get(key)
         if not w:
             continue
+        reset = w.get("resets_at")
+        if reset is None and w.get("resets_in_seconds") is not None:
+            reset = NOW + w["resets_in_seconds"]
         windows.append({
             "label": window_label(w.get("window_minutes")),
             "used_percent": w.get("used_percent"),
-            "resets_at": w.get("resets_at"),
+            "resets_at": reset,
         })
     return {
         "plan": rl.get("plan_type"),
@@ -386,17 +405,29 @@ def quota_from_rate_limits(rl):
     }
 
 
-def fetch_zai_quota(base_url, key, cache):
-    ck = f"quota:zai:{base_url}"
+QUOTA_HOSTS = {"api.z.ai": "zai", "open.bigmodel.cn": "bigmodel"}
+
+
+def quota_host(base_url):
+    """Only https, no userinfo, and only hosts we know serve a quota API."""
+    try:
+        u = urlsplit(base_url or "")
+    except Exception:
+        return None
+    if u.scheme != "https" or u.username or u.password:
+        return None
+    return u.hostname if u.hostname in QUOTA_HOSTS else None
+
+
+def fetch_zai_quota(host, key, cache):
+    ck = f"quota:zai:{host}"
     hit = cache.get(ck)
     if hit and NOW - hit["at"] < QUOTA_TTL:
         return hit["data"]
-    m = re.match(r"(https?://[^/]+)", base_url or "https://api.z.ai")
-    host = m.group(1) if m else "https://api.z.ai"
-    result = {"provider": "zai", "windows": []}
+    result = {"provider": QUOTA_HOSTS[host], "windows": []}
     try:
         raw = http_json(
-            host + "/api/monitor/usage/quota/limit",
+            f"https://{host}/api/monitor/usage/quota/limit",
             {"Authorization": "Bearer " + key, "Accept-Language": "en-US,en"},
         )
         data = raw.get("data") or {}
@@ -445,7 +476,7 @@ def fetch_anthropic_quota(cache):
                 continue
             reset = w.get("resets_at")
             try:
-                reset = time.mktime(time.strptime(reset[:19], "%Y-%m-%dT%H:%M:%S")) if reset else None
+                reset = calendar.timegm(time.strptime(reset[:19], "%Y-%m-%dT%H:%M:%S")) if reset else None
             except Exception:
                 reset = None
             result["windows"].append({
@@ -466,7 +497,7 @@ def main():
     agents = {}
     providers = {}
     entries = [a for a in payload.get("agents", []) if a.get("cwd")]
-    meta = agent_meta([a["id"] for a in entries])
+    meta = agent_meta(entries)
 
     claude_path = {}
     by_cwd = {}
@@ -474,36 +505,39 @@ def main():
         if "claude" in (a.get("app") or "").lower():
             by_cwd.setdefault(a["cwd"], []).append(a["id"])
     for cwd, ids in by_cwd.items():
-        d = os.path.join(HOME, ".claude", "projects", slug(cwd))
-        files = readable_transcripts(d)
-        stamps = {f: last_turn_ts(f) for f in files}
-        pairs = []
-        for aid in ids:
-            m = meta.get(aid) or {}
-            if not m.get("status_ms"):
-                continue
-            at = m["status_ms"] / 1000
-            for f in files:
-                lu, la = stamps[f]
-                ref = lu if m.get("state") == "working" else la
-                if ref:
-                    pairs.append((abs(ref - at), aid, f))
-        used_a, used_f = set(), set()
-        for _, aid, f in sorted(pairs):
-            if aid in used_a or f in used_f:
-                continue
-            used_a.add(aid)
-            used_f.add(f)
-            claude_path[aid] = f
-        for aid in ids:
-            if aid in claude_path:
-                continue
-            avail = [f for f in files if f not in used_f]
-            if not avail:
-                break
-            pick = avail[0]
-            used_f.add(pick)
-            claude_path[aid] = pick
+        try:
+            d = os.path.join(HOME, ".claude", "projects", slug(cwd))
+            files = readable_transcripts(d)
+            stamps = {f: last_turn_ts(f) for f in files}
+            pairs = []
+            for aid in ids:
+                m = meta.get(aid) or {}
+                if not m.get("status_ms"):
+                    continue
+                at = m["status_ms"] / 1000
+                for f in files:
+                    lu, la = stamps[f]
+                    ref = lu if m.get("state") == "working" else la
+                    if ref:
+                        pairs.append((abs(ref - at), aid, f))
+            used_a, used_f = set(), set()
+            for _, aid, f in sorted(pairs):
+                if aid in used_a or f in used_f:
+                    continue
+                used_a.add(aid)
+                used_f.add(f)
+                claude_path[aid] = f
+            for aid in ids:
+                if aid in claude_path:
+                    continue
+                avail = [f for f in files if f not in used_f]
+                if not avail:
+                    break
+                pick = avail[0]
+                used_f.add(pick)
+                claude_path[aid] = pick
+        except Exception:
+            continue
 
     for a in entries:
         aid, app, cwd = a.get("id"), (a.get("app") or "").lower(), a.get("cwd")
@@ -526,13 +560,13 @@ def main():
                 providers.setdefault(info["provider"], None)
 
     if want_quota:
+        # Credentials come only from the global settings, and only go to the
+        # host that global base URL names — never to a repo-supplied URL.
         env = claude_settings_env(None)
         key = env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")
-        base = env.get("ANTHROPIC_BASE_URL", "")
-        if "zai" in providers and key and ("z.ai" in base or "bigmodel" in base):
-            providers["zai"] = fetch_zai_quota(base, key, cache)
-        if "bigmodel" in providers and key:
-            providers["bigmodel"] = fetch_zai_quota("https://open.bigmodel.cn", key, cache)
+        host = quota_host(env.get("ANTHROPIC_BASE_URL"))
+        if key and host and QUOTA_HOSTS[host] in providers:
+            providers[QUOTA_HOSTS[host]] = fetch_zai_quota(host, key, cache)
         if "anthropic" in providers:
             providers["anthropic"] = fetch_anthropic_quota(cache)
         for p in list(providers):
