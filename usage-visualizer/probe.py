@@ -59,7 +59,7 @@ def tail_lines(path, nbytes):
     return data.decode("utf-8", "replace").splitlines()
 
 
-def claude_settings_env(cwd):
+def claude_settings_env(cwd, flag_path=None):
     env = {}
     paths = [os.path.join(HOME, ".claude", "settings.json")]
     if cwd:
@@ -67,6 +67,8 @@ def claude_settings_env(cwd):
             os.path.join(cwd, ".claude", "settings.json"),
             os.path.join(cwd, ".claude", "settings.local.json"),
         ]
+    if flag_path:
+        paths.append(flag_path)
     for p in paths:
         try:
             with open(p) as f:
@@ -161,26 +163,24 @@ def claude_session_tokens(path, cache):
 
 def agent_meta(entries):
     """Status comes live from the mod; only codex needs hc get (open rollout)."""
-    meta, codex_ids = {}, []
+    meta = {}
     for a in entries:
-        aid = a["id"]
-        meta[aid] = {"status_ms": a.get("since"), "state": a.get("status")}
-        if "codex" in (a.get("app") or "").lower():
-            codex_ids.append(aid)
+        meta[a["id"]] = {"status_ms": a.get("since"), "state": a.get("status")}
 
-    def pid_of(aid):
+    def fg_of(aid):
         try:
             r = subprocess.run(["hc", "get", aid, "--json"], capture_output=True, text=True, timeout=5)
-            return (json.loads(r.stdout).get("foreground") or {}).get("pid")
+            return json.loads(r.stdout).get("foreground") or {}
         except Exception:
-            return None
+            return {}
 
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        fgs = list(ex.map(fg_of, [a["id"] for a in entries]))
     pids = {}
-    if codex_ids:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for aid, pid in zip(codex_ids, ex.map(pid_of, codex_ids)):
-                if pid:
-                    pids[aid] = pid
+    for a, fg in zip(entries, fgs):
+        meta[a["id"]]["argv"] = fg.get("argv") or []
+        if "codex" in (a.get("app") or "").lower() and fg.get("pid"):
+            pids[a["id"]] = fg["pid"]
     if not pids:
         return meta
     try:
@@ -265,7 +265,7 @@ def last_turn_ts(path):
     return lu, la
 
 
-def probe_claude(cwd, cache, path=None):
+def probe_claude(cwd, cache, path=None, flag_path=None):
     if not path:
         d = os.path.join(HOME, ".claude", "projects", slug(cwd))
         files = readable_transcripts(d)
@@ -289,7 +289,7 @@ def probe_claude(cwd, cache, path=None):
         + usage.get("cache_read_input_tokens", 0)
         + usage.get("cache_creation_input_tokens", 0)
     )
-    env = claude_settings_env(cwd)
+    env = claude_settings_env(cwd, flag_path)
     base = env.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
     window = 0
     try:
@@ -571,7 +571,14 @@ def main():
                     providers["openai"] = quota_from_rate_limits(info["rate_limits"])
                     providers["openai"]["provider"] = "openai"
             elif "claude" in app:
-                info = probe_claude(cwd, cache, claude_path.get(aid))
+                argv = m.get("argv") or []
+                flag = None
+                for i, x in enumerate(argv):
+                    if x == "--settings" and i + 1 < len(argv):
+                        flag = argv[i + 1]
+                        if not os.path.isabs(flag):
+                            flag = os.path.join(cwd, flag)
+                info = probe_claude(cwd, cache, claude_path.get(aid), flag)
             else:
                 info = None
         except Exception as e:
