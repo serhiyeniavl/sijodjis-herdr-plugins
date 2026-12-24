@@ -1,0 +1,17 @@
+{
+  "place": "none",
+  "overlay": { "width": 420, "height": 760 },
+  "palette": [
+    {
+      "title": "Usage visualizer",
+      "command": "mod.open",
+      "args": { "name": "usage-visualizer" },
+      "words": "quota context tokens usage limits"
+    },
+    {
+      "title": "Usage: jump to advice",
+      "command": "usage-visualizer.advice",
+      "words": "advice playbook context tips"
+    }
+  ]
+}
