@@ -431,7 +431,12 @@ def quota_host(base_url):
 
 def cache_hit(cache, ck):
     hit = cache.get(ck)
-    if isinstance(hit, dict) and isinstance(hit.get("data"), dict) and NOW - hit.get("at", 0) < QUOTA_TTL:
+    if (
+        isinstance(hit, dict)
+        and isinstance(hit.get("data"), dict)
+        and isinstance(hit.get("at"), (int, float))
+        and NOW - hit["at"] < QUOTA_TTL
+    ):
         return hit["data"]
     return None
 
