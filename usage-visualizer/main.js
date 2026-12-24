@@ -25,9 +25,18 @@ function fmtTokens(n) {
 function fmtReset(epochSec) {
   if (!epochSec) return "";
   const s = Math.max(0, epochSec - Date.now() / 1000);
-  if (s < 3600) return Math.ceil(s / 60) + "m";
-  if (s < 86400) return Math.floor(s / 3600) + "h " + Math.ceil((s % 3600) / 60) + "m";
-  return Math.floor(s / 86400) + "d " + Math.floor((s % 86400) / 3600) + "h";
+  if (s <= 0) return "0m";
+  const mins = Math.ceil(s / 60);
+  if (mins < 60) return mins + "m";
+  if (mins < 1440) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h + "h" + (m ? " " + m + "m" : "");
+  }
+  const hours = Math.ceil(mins / 60);
+  const d = Math.floor(hours / 24);
+  const h = hours % 24;
+  return d + "d" + (h ? " " + h + "h" : "");
 }
 
 function pct(used, window) {
@@ -92,12 +101,19 @@ export default class UsageVisualizer extends View {
           .filter((a) => a.cwd);
         const probe = appHome() + "/mods/" + MOD + "/probe.py";
         const r = await exec("python3", ["-I", probe, JSON.stringify({ agents: list, quota: true })], { timeout: 60000 });
-        if (r.code !== 0) throw new Error((r.stderr || "probe failed").trim().slice(0, 300));
-        this.data = JSON.parse(r.stdout);
+        if (r.code !== 0) throw new Error("exec");
+        let parsed;
+        try {
+          parsed = JSON.parse(r.stdout);
+        } catch {
+          throw new Error("invalid");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid");
+        this.data = parsed;
         this.err = null;
         this.lastRefresh = Date.now();
       } catch (e) {
-        this.err = String((e && e.message) || e);
+        this.err = e && e.message === "invalid" ? "invalid response" : "exec failed";
       }
       this.busy = false;
       cx.notify();
@@ -144,6 +160,9 @@ export default class UsageVisualizer extends View {
           ])
         );
       }
+      if (info?.error) {
+        kids.push(sep(), div().text_color(t.blocked).text_size(10).child("usage error"));
+      }
       if (q?.windows?.length) {
         kids.push(sep(), div().text_color(t.muted).child(info.provider + (q.plan ? " " + q.plan : "")));
         for (const w of q.windows.slice(0, 2)) {
@@ -157,16 +176,25 @@ export default class UsageVisualizer extends View {
             ])
           );
         }
-      } else if (info && !info.context) {
+      } else if (info && !info.context && !info.error && !q?.error) {
         kids.push(div().text_color(t.dim).child("no usage data yet"));
+      }
+      if (q?.error) {
+        kids.push(sep(), div().text_color(t.blocked).text_size(10).child("quota error"));
       }
     }
     kids.push(
       div().flex_1(),
-      div().text_color(t.dim).text_size(10).child(
-        (this.err ? "probe err · " : "") +
-          (this.busy ? "probing…" : this.lastRefresh ? Math.round((Date.now() - this.lastRefresh) / 1000) + "s" : "")
-      )
+      div()
+        .max_w(260)
+        .truncate()
+        .text_color(this.err ? t.blocked : t.dim)
+        .text_size(10)
+        .child(
+          this.err
+            ? "probe err: " + this.err
+            : this.busy ? "probing…" : this.lastRefresh ? Math.round((Date.now() - this.lastRefresh) / 1000) + "s" : ""
+        )
     );
     return h_flex()
       .size_full()
@@ -199,14 +227,13 @@ export default class UsageVisualizer extends View {
     return v_flex().gap(5).p(8).bg(t.raised).rounded(8).children([
       h_flex().justify_between().children([
         div().font_semibold().text_color(t.foreground).child(name + (q.plan ? " · " + q.plan : "")),
-        q.error ? div().text_color(t.blocked).text_size(10).child("quota fetch failed") : div(),
+        q.error ? div().text_color(t.blocked).text_size(10).child("quota error") : div(),
       ]),
       ...(rows.length
         ? rows
-        : [div().text_color(t.dim).text_size(11).child(q.note || q.error || "no quota windows reported")]),
-      q.raw && (!rows.length || q.error)
-        ? div().text_color(t.dim).text_size(10).child(q.raw.slice(0, 200))
-        : div(),
+        : q.error
+          ? []
+          : [div().text_color(t.dim).text_size(11).child(q.note || "no quota windows reported")]),
     ]);
   }
 
@@ -247,7 +274,10 @@ export default class UsageVisualizer extends View {
               ]),
               this.bar(p, t),
             ])
-          : div().text_color(t.dim).text_size(11).child(info?.error || "no usage data yet"),
+          : div()
+              .text_color(info?.error ? t.blocked : t.dim)
+              .text_size(11)
+              .child(info?.error ? "usage error" : "no usage data yet"),
       ]);
   }
 

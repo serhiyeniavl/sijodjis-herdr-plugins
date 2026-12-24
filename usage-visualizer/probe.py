@@ -8,6 +8,7 @@ Input (argv[1]): {"agents": [{"id", "app", "cwd"}], "quota": bool}
 """
 import calendar
 import glob
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -29,7 +30,8 @@ def load_cache():
     try:
         with open(CACHE_PATH) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        # Discard legacy totals, raw provider responses and error strings.
+        return d if isinstance(d, dict) and d.get("version") == 2 else {}
     except Exception:
         return {}
 
@@ -40,7 +42,7 @@ def save_cache(cache):
         tmp = f"{CACHE_PATH}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(cache, f)
+            json.dump(dict(cache, version=2), f)
         os.replace(tmp, CACHE_PATH)
     except Exception:
         pass
@@ -79,82 +81,93 @@ def claude_settings_env(cwd, flag_path=None):
 
 
 def provider_of(model, base_url):
-    host = (base_url or "").lower()
+    # Compatibility paths such as /anthropic do not identify the provider.
+    try:
+        host = (urlsplit(base_url or "").hostname or "").rstrip(".")
+    except (ValueError, AttributeError):
+        host = ""
 
-    def by_host():
-        if "z.ai" in host:
-            return "zai"
-        if "bigmodel" in host:
-            return "bigmodel"
-        if "anthropic" in host:
-            return "anthropic"
-        if "qwencloudapi" in host or "maas" in host or "aliyun" in host:
-            return "qwen"
-        if "openai" in host:
-            return "openai"
-        return "custom"
+    def belongs_to(domain):
+        return host == domain or host.endswith("." + domain)
 
     m = (model or "").lower()
     if m.startswith("glm"):
-        return "bigmodel" if "bigmodel" in host else "zai"
+        return "bigmodel" if belongs_to("bigmodel.cn") else "zai"
     if m.startswith("qwen"):
         return "qwen"
     if m.startswith(("gpt", "o1", "o3", "o4")):
         return "openai"
-    if m.startswith("claude") and "anthropic" in host:
-        return "anthropic"
-    return by_host()
+    for domain, provider in (
+        ("z.ai", "zai"), ("bigmodel.cn", "bigmodel"), ("anthropic.com", "anthropic"),
+        ("qwencloudapi.com", "qwen"), ("aliyun.com", "qwen"), ("aliyuncs.com", "qwen"),
+        ("openai.com", "openai"),
+    ):
+        if belongs_to(domain):
+            return provider
+    return "custom"
 
 
 def slug(cwd):
     return re.sub(r"[^a-zA-Z0-9]", "-", cwd)
 
 
-def sum_usage(lines):
-    total = 0
+def records(lines):
     for line in lines:
-        if '"usage"' not in line:
-            continue
         try:
             rec = json.loads(line)
-        except Exception:
+        except (ValueError, UnicodeError, RecursionError):
             continue
-        u = (rec.get("message") or {}).get("usage") or {}
-        total += (
-            u.get("input_tokens", 0)
-            + u.get("cache_creation_input_tokens", 0)
-            + u.get("cache_read_input_tokens", 0)
-            + u.get("output_tokens", 0)
-        )
-    return total
+        if isinstance(rec, dict):
+            yield rec
+
+
+def assistant_usage(rec):
+    message = rec.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    usage = message.get("usage")
+    if not isinstance(usage, dict) or not usage:
+        return None
+    counts = [usage.get(k, 0) for k in (
+        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"
+    )]
+    if not all(isinstance(n, int) and n >= 0 for n in counts):
+        return None
+    return message, sum(counts[:3]), sum(counts)
 
 
 def claude_session_tokens(path, cache):
     try:
-        st = os.stat(path)
-        if st.st_size > 64 * 1024 * 1024:
-            return None
-        key = "tok:" + path
-        hit = cache.get(key)
-        if not isinstance(hit, dict):
-            hit = {}
-        start = base = 0
-        if hit.get("size", 0) <= st.st_size and hit.get("line_start", 0) <= st.st_size:
-            start, base = hit.get("line_start", 0), hit.get("total", 0)
         with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            if st.st_size > 64 * 1024 * 1024:
+                return None
+            key = "tok:" + path
+            hit = cache.get(key)
+            if not isinstance(hit, dict):
+                hit = {}
+            if hit.get("inode") != st.st_ino or hit.get("size", 0) > st.st_size:
+                hit = {}
+            start = hit.get("line_start", 0)
+            total = hit.get("total", 0)
+            # One assistant message can span multiple content blocks, even across polls.
+            by_id = hit.get("by_id", {})
             f.seek(start)
-            data = f.read()
-        lines = data.split(b"\n")
-        partial = b""
-        if data and not data.endswith(b"\n"):
-            partial = lines.pop()
-        elif lines:
-            lines.pop()
-        total = base + sum_usage(l.decode("utf-8", "replace") for l in lines)
+            data = f.read(st.st_size - start)
+        complete = data.rfind(b"\n") + 1
+        for rec in records(data[:complete].split(b"\n")):
+            item = assistant_usage(rec)
+            if not item:
+                continue
+            message, _, tokens = item
+            mid = message.get("id")
+            if isinstance(mid, str) and mid:
+                total -= by_id.get(mid, 0)
+                by_id[mid] = tokens
+            total += tokens
         cache[key] = {
-            "size": st.st_size,
-            "total": total,
-            "line_start": st.st_size - len(partial),
+            "size": st.st_size, "inode": st.st_ino, "total": total,
+            "line_start": start + complete, "by_id": by_id,
         }
         return total
     except Exception:
@@ -162,7 +175,7 @@ def claude_session_tokens(path, cache):
 
 
 def agent_meta(entries):
-    """Status comes live from the mod; only codex needs hc get (open rollout)."""
+    """Read Claude settings flags and Codex process IDs from hc."""
     meta = {}
     for a in entries:
         meta[a["id"]] = {"status_ms": a.get("since"), "state": a.get("status")}
@@ -245,12 +258,11 @@ def readable_transcripts(d):
 
 def last_turn_ts(path):
     lu = la = None
-    for line in reversed(tail_lines(path, 256 * 1024)):
-        try:
-            rec = json.loads(line)
-        except Exception:
+    for rec in records(reversed(tail_lines(path, 256 * 1024))):
+        message = rec.get("message")
+        if not isinstance(message, dict):
             continue
-        ts, role = rec.get("timestamp"), (rec.get("message") or {}).get("role")
+        ts, role = rec.get("timestamp"), message.get("role")
         if not ts:
             continue
         try:
@@ -266,30 +278,17 @@ def last_turn_ts(path):
     return lu, la
 
 
-def probe_claude(cwd, cache, path=None, flag_path=None):
+def probe_claude(cwd, cache, path, flag_path=None):
     if not path:
-        d = os.path.join(HOME, ".claude", "projects", slug(cwd))
-        files = readable_transcripts(d)
-        if not files:
-            return None
-        path = files[0]
-    model = usage = ts = None
-    for line in reversed(tail_lines(path, 512 * 1024)):
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        m = rec.get("message") or {}
-        if m.get("role") == "assistant" and m.get("usage"):
-            usage, model, ts = m["usage"], m.get("model"), rec.get("timestamp")
-            break
-    if not usage:
         return None
-    used = (
-        usage.get("input_tokens", 0)
-        + usage.get("cache_read_input_tokens", 0)
-        + usage.get("cache_creation_input_tokens", 0)
-    )
+    for rec in records(reversed(tail_lines(path, 512 * 1024))):
+        item = assistant_usage(rec)
+        if item:
+            message, used, _ = item
+            model, ts = message.get("model"), rec.get("timestamp")
+            break
+    else:
+        return None
     env = claude_settings_env(cwd, flag_path)
     base = env.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
     window = 0
@@ -305,7 +304,6 @@ def probe_claude(cwd, cache, path=None, flag_path=None):
         "harness": "claude-code",
         "provider": provider_of(model, base),
         "model": model,
-        "base_url": base,
         "context": {"used": used, "window": window},
         "session_tokens": claude_session_tokens(path, cache),
         "last_activity": ts,
@@ -313,7 +311,7 @@ def probe_claude(cwd, cache, path=None, flag_path=None):
     }
 
 
-def probe_codex(cwd, forced=None):
+def probe_codex(cwd, forced=None, reserved=()):
     if forced:
         cands = [forced]
     else:
@@ -323,45 +321,58 @@ def probe_codex(cwd, forced=None):
             t = time.localtime(NOW - day * 86400)
             d = os.path.join(root, f"{t.tm_year:04d}", f"{t.tm_mon:02d}", f"{t.tm_mday:02d}")
             cands += glob.glob(os.path.join(d, "rollout-*.jsonl"))
-        cands.sort(key=mtime, reverse=True)
+        cands = sorted((f for f in cands if f not in reserved), key=mtime, reverse=True)
     for path in cands[:40]:
         meta = None
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for _ in range(5):
-                    line = f.readline()
-                    if not line:
-                        break
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
+                for rec in records(f.readline() for _ in range(5)):
+                    payload = rec.get("payload")
+                    if not isinstance(payload, dict):
                         continue
-                    p = rec.get("payload") or {}
-                    if p.get("cwd") or (p.get("payload") or {}).get("cwd"):
-                        meta = p if p.get("cwd") else p["payload"]
+                    meta = payload if payload.get("cwd") else payload.get("payload")
+                    if isinstance(meta, dict) and meta.get("cwd"):
                         break
+                    meta = None
         except Exception:
             continue
         if not meta or (not forced and meta.get("cwd") != cwd):
             continue
+        # Background reviews can write a newer rollout in the same directory.
+        source = meta.get("source")
+        if not forced and isinstance(source, dict) and "subagent" in source:
+            continue
         info = rl = model = None
-        for line in reversed(tail_lines(path, 256 * 1024)):
-            try:
-                rec = json.loads(line)
-            except Exception:
+        quota_ts = 0
+        for rec in records(reversed(tail_lines(path, 256 * 1024))):
+            p = rec.get("payload")
+            if not isinstance(p, dict):
                 continue
-            p = rec.get("payload") or {}
             rtype = p.get("type") or rec.get("type")
             if rtype == "turn_context" and not model:
                 model = p.get("model")
-            if rtype == "token_count" and not info:
-                info, rl = p.get("info") or {}, p.get("rate_limits")
-            if info and model:
+            if rtype == "token_count":
+                candidate = p.get("info")
+                if not info and isinstance(candidate, dict) and isinstance(candidate.get("last_token_usage"), dict):
+                    info = candidate
+                limits = p.get("rate_limits")
+                if not rl and isinstance(limits, dict):
+                    quota = quota_from_rate_limits(limits)
+                    if not quota["windows"]:
+                        continue
+                    rl = quota
+                    try:
+                        quota_ts = datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp()
+                    except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+                        pass
+            if info and model and rl:
                 break
         if not info:
             continue
         last = info.get("last_token_usage") or {}
-        total = info.get("total_token_usage") or {}
+        total = info.get("total_token_usage")
+        if not isinstance(total, dict):
+            total = {}
         out = {
             "harness": "codex",
             "provider": "openai",
@@ -375,18 +386,24 @@ def probe_codex(cwd, forced=None):
         }
         if rl:
             out["rate_limits"] = rl
+            out["quota_ts"] = quota_ts
         return out
     return None
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def http_json(url, headers, timeout=8):
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
 def window_label(minutes):
-    if not minutes:
+    if not isinstance(minutes, (float, int)) or not minutes:
         return "window"
     if minutes < 60:
         return f"{minutes}m"
@@ -399,10 +416,10 @@ def quota_from_rate_limits(rl):
     windows = []
     for key in ("primary", "secondary"):
         w = rl.get(key)
-        if not w:
+        if not isinstance(w, dict) or not isinstance(w.get("used_percent"), (int, float)):
             continue
         reset = w.get("resets_at")
-        if reset is None and w.get("resets_in_seconds") is not None:
+        if reset is None and isinstance(w.get("resets_in_seconds"), (int, float)):
             reset = NOW + w["resets_in_seconds"]
         windows.append({
             "label": window_label(w.get("window_minutes")),
@@ -412,7 +429,6 @@ def quota_from_rate_limits(rl):
     return {
         "plan": rl.get("plan_type"),
         "windows": windows,
-        "credits": (rl.get("credits") or {}).get("balance"),
     }
 
 
@@ -458,21 +474,20 @@ def fetch_zai_quota(host, key, cache):
         for lim in limits:
             reset = lim.get("nextResetTime")
             reset = reset / 1000 if reset else None
+            unit = {3: "h", 6: "w"}.get(lim.get("unit"))
+            count = lim.get("number")
             label = lim.get("type") or "limit"
-            if reset:
-                hours = (reset - NOW) / 3600
-                if hours <= 6:
-                    label = "5h"
-                elif hours <= 24 * 8:
-                    label = "weekly"
+            if unit and isinstance(count, int) and count > 0:
+                label = "weekly" if unit == "w" and count == 1 else f"{count}{unit}"
             result["windows"].append({
                 "label": label,
                 "used_percent": lim.get("percentage"),
                 "resets_at": reset,
             })
-        result["raw"] = json.dumps(raw)[:1200]
-    except Exception as e:
-        result["error"] = str(e)[:200]
+        if not result["windows"]:
+            result["error"] = "No quota data returned"
+    except Exception:
+        result["error"] = "Unable to retrieve account quota"
     cache[ck] = {"at": NOW, "data": result}
     return result
 
@@ -507,8 +522,8 @@ def fetch_anthropic_quota(cache):
                 "used_percent": w.get("utilization"),
                 "resets_at": reset,
             })
-    except Exception as e:
-        result["error"] = str(e)[:200]
+    except Exception:
+        result["error"] = "Unable to retrieve account quota"
     cache[ck] = {"at": NOW, "data": result}
     return result
 
@@ -527,6 +542,7 @@ def main():
     for a in entries:
         if "claude" in (a.get("app") or "").lower():
             by_cwd.setdefault(a["cwd"], []).append(a["id"])
+    used_f = set()
     for cwd, ids in by_cwd.items():
         try:
             d = os.path.join(HOME, ".claude", "projects", slug(cwd))
@@ -543,7 +559,7 @@ def main():
                     ref = lu if m.get("state") == "working" else la
                     if ref:
                         pairs.append((abs(ref - at), aid, f))
-            used_a, used_f = set(), set()
+            used_a = set()
             for _, aid, f in sorted(pairs):
                 if aid in used_a or f in used_f:
                     continue
@@ -562,15 +578,28 @@ def main():
         except Exception:
             continue
 
+    # Reserve open rollouts before matching any process by working directory.
+    reserved = {m["path"] for m in meta.values() if m.get("path")}
+    assigned = set()
+    latest_quota = -1
     for a in entries:
         aid, app, cwd = a.get("id"), (a.get("app") or "").lower(), a.get("cwd")
         m = meta.get(aid) or {}
         try:
             if "codex" in app:
-                info = probe_codex(cwd, m.get("path"))
-                if info and info.get("rate_limits"):
-                    providers["openai"] = quota_from_rate_limits(info["rate_limits"])
-                    providers["openai"]["provider"] = "openai"
+                exact = m.get("path")
+                if exact and exact in assigned:
+                    continue
+                info = probe_codex(cwd, exact, reserved)
+                if info:
+                    assigned.add(info["session_file"])
+                    reserved.add(info["session_file"])
+                    limits = info.pop("rate_limits", None)
+                    ts = info.pop("quota_ts", 0)
+                    if limits and ts > latest_quota:
+                        providers["openai"] = limits
+                        providers["openai"]["provider"] = "openai"
+                        latest_quota = ts
             elif "claude" in app:
                 argv = m.get("argv") or []
                 flag = None
@@ -586,8 +615,8 @@ def main():
                 info = probe_claude(cwd, cache, claude_path.get(aid), flag)
             else:
                 info = None
-        except Exception as e:
-            info = {"error": str(e)[:200]}
+        except Exception:
+            info = {"error": "Unable to read session usage"}
         if info:
             agents[aid] = info
             if info.get("provider"):

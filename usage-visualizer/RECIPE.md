@@ -34,8 +34,9 @@ column; `mod.json` place "none" plus two palette entries. `main.js` (View,
 gpui-kit div/h_flex/v_flex, ScrollHandle, theme colors) and `probe.py`
 (python3 -I). herdr functions: agents, panes, focused, props, theme, exec,
 appHome, window, checking, nextCommand, openOverlay, run. Programs run by the
-probe: `hc get` (codex terminals only), `ps`, `lsof`, and `security
-find-generic-password -s "Claude Code-credentials"` (Anthropic path only).
+probe: `hc get` (every live agent terminal, for argv/cwd/pid), `ps`, `lsof`,
+and `security find-generic-password -s "Claude Code-credentials"` (Anthropic
+path only).
 Files read: `~/.claude/projects/<slug>/*.jsonl` transcripts,
 `~/.claude/settings.json` (global env only, for the quota key/base URL),
 `~/.codex/sessions/**/rollout-*.jsonl`, and — for display only (provider
@@ -45,20 +46,37 @@ any `--settings <file>` named in the agent's own argv (highest precedence,
 e.g. `~/.claude/qwen.json`). Network: `https://api.z.ai` or
 `https://open.bigmodel.cn` `/api/monitor/usage/quota/limit` (Bearer key from
 global settings, only to the host that global base URL names), and
-`https://api.anthropic.com/api/oauth/usage` (Keychain OAuth token). Cache:
-`<appHome>/data/usage-visualizer-cache.json`, mode 0600, atomic replace.
+`https://api.anthropic.com/api/oauth/usage` (Keychain OAuth token).
+Credentials are sent only to their own provider, authenticated requests
+refuse redirects, and probe output/cache/UI omit raw provider responses,
+base URLs and unsanitized provider errors (only short error categories).
+Cache: `<appHome>/data/usage-visualizer-cache.json`, mode 0600, atomic
+replace.
+
+**Tests:** offline regression tests live in `test_probe.py`; run with
+`python3 -I test_probe.py` (no network access required).
 
 **Watch out:** gpui elements are single-use — separators/bars must be factory
 calls. Symlinked mod folders pass check but never hot-reload; install copies.
 Shipped layouts accept no structure: the band block needs a personal layout.
-Some transcripts are root-owned: skip unreadable files, tolerate OSError.
-Claude terminals map to transcripts by matching `agents().since` against the
-last user (working) / assistant (idle) record timestamp per cwd; codex maps
-exactly via the rollout its process holds open (`lsof`). Claude session-token
-totals are incremental: cache keeps total + byte offset of the first unparsed
-(partial) line. qwen token-plan has no quota API (tokens only); the Anthropic
-OAuth path is implemented but untested on machines without a subscription.
-Provider labels come from the transcript model first, base URL second.
+Some transcripts are root-owned: skip unreadable files, tolerate OSError, and
+skip malformed JSON records independently so one bad line never drops the
+rest. A transcript is never reused across agents: only Codex's `lsof` open
+rollout mapping is exact; Claude terminal matching is a heuristic (nearest
+last user/assistant record timestamp to `agents().since`). Exact and
+heuristic assignments are reserved first, then cwd fallbacks only take
+unreserved, unassigned files. Claude session-token totals are incremental and
+deduplicate repeated assistant records by message ID across reads; the cache
+stores total + message IDs + byte offset of the first unparsed (partial) line,
+is invalidated by format change, truncation or replacement, and each read is
+bounded to the fstat snapshot. Codex quota picks the freshest actual
+`rate_limits` by event timestamp independent of token-count info, and the
+freshest across agents wins. Z.ai window labels use duration metadata or the
+stable limit type, never remaining reset time; reset countdowns carry rounded
+minutes (`1h 60m` becomes `2h`). qwen token-plan has no quota API (tokens
+only); the Anthropic OAuth path is implemented but untested on machines
+without a subscription. Provider labels come from the transcript model first,
+base URL second (the URL itself is not emitted).
 
 **Done when:** `herdr-app check` passes; `herdr-app shot` shows the band with
 ctx + quota for a focused Z.ai or Codex agent and the full panel with quota
