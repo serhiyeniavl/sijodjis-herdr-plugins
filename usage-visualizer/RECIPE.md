@@ -1,7 +1,7 @@
 # usage-visualizer
 
 A Herdr mod that keeps every agent's context fill and every provider's account
-quota in view: a 44px band along the bottom of the window follows the focused
+quota in view: a 32px band along the bottom of the window follows the focused
 pane, and a full panel (palette: "Usage visualizer") lists all agents with
 context bars, session token totals, shared quota bars with reset countdowns,
 dynamic advice and a foldable context best-practices playbook.
@@ -29,7 +29,7 @@ Advice card warns when several agents share one provider, when context passes
 60/85%, or when a quota window passes 80%.
 
 **Built from:** personal layout block `usage-band` (`content.mod`
-usage-visualizer, `props {band:true}`, size px 44) appended to the `work`
+usage-visualizer, `props {band:true}`, size px 32) appended to the `work`
 column; `mod.json` place "none" plus two palette entries. `main.js` (View,
 gpui-kit div/h_flex/v_flex, ScrollHandle, theme colors) and `probe.py`
 (python3 -I). herdr functions: agents, panes, focused, props, theme, exec,
